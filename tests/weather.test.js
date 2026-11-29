@@ -170,5 +170,5 @@ test("Heizjahr-Prognose nutzt Wetter-Tageswerte statt Kurve", () => {
   assert.equal(wx.usedWeather, true); assert.equal(plain.usedWeather, false);
   const restDays = C.dayIdx(wx.to) - C.dayIdx(new Date(2026, 10, 20));
   near(wx.restL, 5 * restDays, 1e-6);
-  assert.ok(wx.high - wx.total < plain.high - plain.total, "Spanne mit Wetter enger");
+  assert.ok((wx.high - wx.total) / wx.rest < (plain.high - plain.total) / plain.rest, "Spanne mit Wetter relativ enger");
 });

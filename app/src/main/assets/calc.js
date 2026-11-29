@@ -35,6 +35,27 @@
   }
   const toIdx = (d) => (d == null ? null : typeof d === "number" ? d : dayIdx(d));
 
+  /** Zeitpunkt als Tagesindex mit Bruchteil (Ortszeit): "2026-11-29T18:00" → Tag + 0,75.
+      Ohne Uhrzeit (ältere Einträge) gilt 12:00 Uhr – der Fehler ist so an beiden Enden am kleinsten.
+      Gerechnet wird in Wanduhr-Zeit; an den zwei Umstellungstagen weicht das höchstens 1 Stunde ab. */
+  function timeIdx(s) {
+    const str = String(s);
+    const m = /T(\d{1,2}):(\d{2})/.exec(str);
+    const frac = m ? (Math.min(23, +m[1]) * 60 + Math.min(59, +m[2])) / 1440 : 0.5;
+    return dayIdx(parseD(str)) + frac;
+  }
+  /** Date-Objekt (mit Uhrzeit) → Tagesindex mit Bruchteil. */
+  function timeOfDate(d) {
+    return dayIdx(d) + (d.getHours() * 60 + d.getMinutes()) / 1440;
+  }
+  /** Tagesindex mit Bruchteil → Date (Ortszeit). */
+  function dateTimeOf(t) {
+    const d = Math.floor(t), mins = Math.round((t - d) * 1440);
+    const x = dateOf(d); x.setHours(0, mins, 0, 0); return x;
+  }
+  /** Mindestabstand zweier Vollbetankungen, damit ein eigener Abschnitt entsteht (sonst zusammengelegt). */
+  const MIN_GAP = 0.5;
+
   /* ---------- Heizjahr ---------- */
   function normStart(sm) { sm = +sm; return sm >= 0 && sm < 12 && Number.isInteger(sm) ? sm : 8; }
   /** Heizjahr (Startjahr) eines Datums. Beginn im Monat sm (0 = Januar … 8 = September). */
@@ -55,8 +76,7 @@
      zu dem Preis, zu dem er gekauft wurde. Ohne Tankgröße: Preis der Nachfüllung. */
   const ppl = (x) => (x.liters ? (x.total || 0) / x.liters : 0);
   function sortFills(fills) {
-    return [...fills].sort((a, b) =>
-      dayIdx(parseD(a.date)) - dayIdx(parseD(b.date)) || (a.created || 0) - (b.created || 0));
+    return [...fills].sort((a, b) => timeIdx(a.date) - timeIdx(b.date) || (a.created || 0) - (b.created || 0));
   }
 
   function intervals(fills, cap) {
@@ -83,17 +103,18 @@
       accL += x.liters || 0; accC += x.total || 0; members.push(x);
       if (!x.full) { if (fifo) q.push({ l: x.liters || 0, p: ppl(x) }); continue; }
 
-      const a = dayIdx(parseD(start.date)), b = dayIdx(parseD(x.date)), d = b - a;
+      // Abschnitt von Tankzeitpunkt zu Tankzeitpunkt (Bruchteile von Tagen)
+      const a = timeIdx(start.date), b = timeIdx(x.date), d = b - a;
       const fallbackP = accL ? accC / accL : 0;
       const cost = fifo ? take(accL, fallbackP) : accC;
       if (fifo) q.push({ l: x.liters || 0, p: ppl(x) });
 
-      if (d > 0) {
-        out.push({ from: dateOf(a), to: dateOf(b), fromD: a, toD: b, days: d, liters: accL, cost, paid: accC,
+      if (d >= MIN_GAP) {
+        out.push({ from: dateOf(Math.floor(a)), to: dateOf(Math.floor(b)), fromD: a, toD: b, days: d, liters: accL, cost, paid: accC,
           rate: accL / d, costRate: cost / d, price: accL ? cost / accL : 0, end: x, members: [...members] });
         start = x;
       } else if (out.length) {
-        // Zweite Vollbetankung am selben Tag: gehört zum vorigen Abschnitt
+        // Zweite Vollbetankung kurz danach (< 12 h): gehört zum vorigen Abschnitt
         const last = out[out.length - 1];
         last.liters += accL; last.cost += cost; last.paid += accC;
         last.rate = last.liters / last.days; last.costRate = last.cost / last.days;
@@ -119,10 +140,17 @@
     return { liters: L, cost: C, days: D };
   }
 
-  /** Rate (l/Tag) des Abschnitts, der Tag i enthält, sonst null. */
+  /** Abschnitt, der den Zeitpunkt i enthält (bei ganzen Tagen: Tagesmitte), sonst null. */
   function rateAt(ivs, i) {
-    for (const iv of ivs) if (i >= iv.fromD && i < iv.toD) return iv;
+    const t = Number.isInteger(i) ? i + 0.5 : i;
+    for (const iv of ivs) if (t >= iv.fromD && t < iv.toD) return iv;
     return null;
+  }
+  /** Welcher Anteil von Tag d (0…1) durch bekannte Abschnitte abgedeckt ist. */
+  function knownFrac(ivs, d) {
+    let f = 0;
+    for (const iv of ivs) { const s = Math.max(iv.fromD, d), e = Math.min(iv.toD, d + 1); if (e > s) f += e - s; }
+    return Math.min(1, f);
   }
 
   /* ---------- Prognose fürs Heizjahr ----------
@@ -148,9 +176,9 @@
     // 2. Skalierung aus bis zu einem Jahr bekannter Daten
     const kFrom = Math.max(firstFrom, lastTo - 365);
     let kL = 0, kW = 0;
-    for (let d = kFrom; d < lastTo; d++) {
-      const iv = rateAt(ivs, d);
-      if (iv) { kL += iv.rate; kW += weight(d); }
+    for (let d = Math.floor(kFrom); d < lastTo; d++) {
+      const s = share(ivs, Math.max(d, kFrom), Math.min(d + 1, lastTo));
+      if (s.days > 0) { kL += s.liters; kW += weight(d) * s.days; }
     }
     const k = kW > 0 ? kL / kW : 0;
     const coverage = Math.min(1, kW / 1000);
@@ -159,9 +187,9 @@
 
     // 3. Eigene Monatswerte aus früheren Heizjahren
     const acc = Array.from({ length: 12 }, () => ({ L: 0, D: 0 }));
-    for (let d = firstFrom; d < Math.min(A, lastTo); d++) {
-      const iv = rateAt(ivs, d);
-      if (iv) { const m = monthOf(d); acc[m].L += iv.rate; acc[m].D++; }
+    for (let d = Math.floor(firstFrom); d < Math.min(A, lastTo); d++) {
+      const s = share(ivs, d, Math.min(d + 1, A));
+      if (s.days > 0) { const m = monthOf(d); acc[m].L += s.liters; acc[m].D += s.days; }
     }
     const own = acc.map((a) => (a.D >= 20 ? a.L / a.D : null));
 
@@ -177,16 +205,17 @@
 
     let gapL = 0, restL = 0, uC = 0, ownDays = 0, preDays = 0, wxDays = 0;
     for (let d = A; d < B; d++) {
-      const known = d >= firstFrom && d < lastTo && rateAt(ivs, d);
-      if (known) continue;
+      const kf = knownFrac(ivs, d);   // Teil des Tages, der schon durch Tankfüllungen bekannt ist
+      const open = 1 - kf;
+      if (open <= 1e-9) continue;
       const m = monthOf(d);
       // Wetterbasierter Tageswert (gelerntes Modell × Heizgrade), falls vorhanden
       const wx = opts.dayRate ? opts.dayRate(d) : null;
       const useOwn = !wx && own[m] != null;
-      const r = wx ? wx.rate : useOwn ? own[m] : k * weight(d);
+      const r = (wx ? wx.rate : useOwn ? own[m] : k * weight(d)) * open;
       if (useOwn) ownDays++;
       if (wx) wxDays++;
-      if (d < firstFrom) preDays++;
+      if (d + 1 <= firstFrom) preDays++;
       const mo = months[Math.min(11, months.findIndex((x) => d >= x.startD && d < x.endD))];
       mo.estL += r; mo.estC += r * price; if (useOwn) mo.own = true;
       if (d < T) { gapL += r; mo.estPastL += r; } else restL += r;
@@ -204,7 +233,7 @@
       low: Math.max(known.cost, total - uC), high: total + uC,
       liters: known.liters + gapL + restL,
       months, usedOwn: ownDays > 0, usedWeather: wxDays > 0, preTracking: preDays > 0, coverage,
-      lastKnown: dateOf(lastTo),
+      lastKnown: dateOf(Math.floor(lastTo)),
     };
   }
 
@@ -223,30 +252,54 @@
   const BASES = [12, 14, 16, 18, 20];
   const DEFAULT_BASE = 16;
 
-  /** Stundenwerte (ISO-Zeit lokal, °C) → { Tagesindex: { h:[Gradtage je Basis], tmin, tmax } } (nur Tage mit ≥ 20 Stunden). */
+  /** Stundenwerte (ISO-Zeit lokal, °C) → { Tagesindex: { h:[Gradtage je Basis], q:[4 Blöcke × Basen], tmin, tmax } }.
+      q = mittlere Heizgrade in den Blöcken 0–6, 6–12, 12–18, 18–24 Uhr (die Nacht ist meist am kältesten),
+      damit Abschnitte, die mitten am Tag beginnen oder enden, richtig gewichtet werden.
+      Nur Tage mit ≥ 20 Stunden; q nur, wenn jeder Block ≥ 4 Stunden hat. */
   function dailyFromHourly(times, temps) {
     const acc = {};
     for (let i = 0; i < times.length; i++) {
       const v = temps[i];
       if (v == null || !isFinite(v)) continue;
       const d = dayIdx(parseD(times[i]));
-      const o = acc[d] || (acc[d] = { s: BASES.map(() => 0), n: 0, tmin: Infinity, tmax: -Infinity });
-      BASES.forEach((b, k) => { o.s[k] += Math.max(0, b - v); });
-      o.n++; o.tmin = Math.min(o.tmin, v); o.tmax = Math.max(o.tmax, v);
+      const hm = /T(\d{1,2})/.exec(times[i]); const blk = hm ? Math.min(3, Math.floor(+hm[1] / 6)) : 0;
+      const o = acc[d] || (acc[d] = { s: BASES.map(() => 0), n: 0, tmin: Infinity, tmax: -Infinity,
+        qs: [0, 1, 2, 3].map(() => BASES.map(() => 0)), qn: [0, 0, 0, 0] });
+      BASES.forEach((b, k) => { const x = Math.max(0, b - v); o.s[k] += x; o.qs[blk][k] += x; });
+      o.n++; o.qn[blk]++; o.tmin = Math.min(o.tmin, v); o.tmax = Math.max(o.tmax, v);
     }
     const out = {};
     for (const [d, o] of Object.entries(acc)) {
-      if (o.n >= 20) out[d] = { h: o.s.map((x) => x / o.n), tmin: o.tmin, tmax: o.tmax };
+      if (o.n < 20) continue;
+      const r = { h: o.s.map((x) => x / o.n), tmin: o.tmin, tmax: o.tmax };
+      if (o.qn.every((n) => n >= 4)) r.q = o.qs.map((row, b) => row.map((x) => x / o.qn[b]));
+      out[d] = r;
     }
     return out;
   }
 
+  const interp = (row, base) => {
+    const x = (Math.min(BASES[BASES.length - 1], Math.max(BASES[0], base)) - BASES[0]) / 2;
+    const i = Math.floor(x), f = x - i;
+    return i >= BASES.length - 1 ? row[BASES.length - 1] : row[i] * (1 - f) + row[i + 1] * f;
+  };
   /** Gradtage eines Tagesdatensatzes zur Basis (zwischen den gespeicherten Basen linear). */
   function hddAt(rec, base) {
     if (!rec) return null;
-    const x = (Math.min(BASES[BASES.length - 1], Math.max(BASES[0], base)) - BASES[0]) / 2;
-    const i = Math.floor(x), f = x - i;
-    return i >= BASES.length - 1 ? rec.h[BASES.length - 1] : rec.h[i] * (1 - f) + rec.h[i + 1] * f;
+    return interp(rec.h, base);
+  }
+  /** Gradtage im Tagesausschnitt [f0, f1) (0 = Mitternacht, 1 = nächste Mitternacht).
+      Mit Blockwerten nach Tageszeit gewichtet, sonst gleichmäßig über den Tag. */
+  function hddPart(rec, base, f0 = 0, f1 = 1) {
+    if (!rec) return null;
+    if (f1 <= f0) return 0;
+    if (!rec.q) return interp(rec.h, base) * (f1 - f0);
+    let s = 0;
+    for (let b = 0; b < 4; b++) {
+      const o = Math.min(f1, (b + 1) / 4) - Math.max(f0, b / 4);
+      if (o > 0) s += interp(rec.q[b], base) * o;
+    }
+    return s;
   }
 
   /** Klima je Kalendertag: Mittel aus mehreren Jahren (±3 Tage geglättet). Liefert d → Datensatz. */
@@ -279,14 +332,15 @@
     const out = [];
     for (const iv of ivs) {
       if (since != null && iv.fromD < since) continue;
-      const recs = []; let ok = true;
-      for (let d = iv.fromD; d < iv.toD; d++) {
-        if (isPaused(pauses, d)) continue;
+      const parts = []; let ok = true, days = 0;
+      for (let d = Math.floor(iv.fromD); d < iv.toD; d++) {
+        const f0 = Math.max(iv.fromD, d) - d, f1 = Math.min(iv.toD, d + 1) - d;
+        if (f1 <= f0 || isPaused(pauses, d)) continue;
         const r = dayRec(d);
         if (!r) { ok = false; break; }
-        recs.push(r);
+        parts.push({ rec: r, f0, f1 }); days += f1 - f0;
       }
-      if (ok && recs.length) out.push({ liters: iv.liters, days: recs.length, recs });
+      if (ok && parts.length) out.push({ liters: iv.liters, days, parts });
     }
     return out;
   }
@@ -308,7 +362,7 @@
   function fitWeather(samples) {
     if (!samples.length) return null;
     const tryBase = (base) => {
-      const S = samples.map((s) => ({ L: s.liters, D: s.days, H: s.recs.reduce((x, r) => x + hddAt(r, base), 0) }));
+      const S = samples.map((s) => ({ L: s.liters, D: s.days, H: s.parts.reduce((x, p) => x + hddPart(p.rec, base, p.f0, p.f1), 0) }));
       const m = fitAB(S);
       const sse = S.reduce((x, s) => x + (s.L - m.a * s.D - m.b * s.H) ** 2, 0);
       return { ...m, base, sse };
@@ -330,29 +384,42 @@
     return { a: best.a, b: best.b, base: best.base, n: samples.length, days };
   }
 
-  /** Verbrauch eines Tages laut Modell (0 bei Pause, null ohne Wetter). */
-  function usageOf(model, rec, paused) {
+  /** Verbrauch laut Modell für den Tagesausschnitt [f0, f1) (0 bei Pause, null ohne Wetter). */
+  function usageOf(model, rec, paused, f0 = 0, f1 = 1) {
     if (paused) return 0;
     if (!model || !rec) return null;
-    return model.a + model.b * hddAt(rec, model.base);
+    return model.a * (f1 - f0) + model.b * hddPart(rec, model.base, f0, f1);
   }
 
-  /** Tank ab der letzten Vollbetankung (Tag fillD, voll = cap) Tag für Tag leerrechnen.
-      useOf(d) → Liter oder null (keine Daten). Ergebnis: Inhalt zu Beginn jedes Tages, Leer-Tag (Bruchteil). */
-  function simulateTank(cap, fillD, useOf, maxDays = 400) {
-    let left = cap; const left0 = [];
-    for (let d = fillD; d < fillD + maxDays; d++) {
-      left0.push(left);
-      const u = useOf(d);
-      if (u == null) return { left: left0, emptyD: null, until: d };
-      if (u > 0 && left - u <= 0) return { left: left0, emptyD: d + left / u, until: d + 1 };
+  /** Tank ab der letzten Vollbetankung (Zeitpunkt fillT mit Bruchteil, voll = cap) leerrechnen.
+      useOf(d, f0, f1) → Liter im Ausschnitt [f0, f1) von Tag d, oder null (keine Daten).
+      Schritte von je 24 h ab dem Tankzeitpunkt; left[i] = Inhalt bei fillT + i Tagen. */
+  function simulateTank(cap, fillT, useOf, maxDays = 400) {
+    const span = (t0, t1) => { // Verbrauch zwischen zwei Zeitpunkten, tageweise zerlegt
+      let u = 0;
+      for (let d = Math.floor(t0); d < t1; d++) {
+        const f0 = Math.max(t0, d) - d, f1 = Math.min(t1, d + 1) - d;
+        if (f1 <= f0) continue;
+        const x = useOf(d, f0, f1);
+        if (x == null) return null;
+        u += x;
+      }
+      return u;
+    };
+    let left = cap; const out = [];
+    for (let i = 0; i < maxDays; i++) {
+      out.push(left);
+      const t0 = fillT + i, u = span(t0, t0 + 1);
+      if (u == null) return { left: out, emptyD: null, until: t0 };
+      if (u > 0 && left - u <= 0) return { left: out, emptyD: t0 + left / u, until: t0 + 1 };
       left -= u;
     }
-    return { left: left0, emptyD: null, until: fillD + maxDays };
+    return { left: out, emptyD: null, until: fillT + maxDays };
   }
 
   const Calc = { DAY, GTZ, parseD, dayIdx, dateOf, weight, daysInMonth, hjOf, hjRange,
-    BASES, DEFAULT_BASE, dailyFromHourly, hddAt, climateFrom, isPaused, weatherSamples, fitWeather, usageOf, simulateTank,
+    timeIdx, timeOfDate, dateTimeOf, MIN_GAP,
+    BASES, DEFAULT_BASE, dailyFromHourly, hddAt, hddPart, climateFrom, isPaused, weatherSamples, fitWeather, usageOf, simulateTank,
     sortFills, intervals, share, forecast, tankLeft };
   if (typeof module !== "undefined" && module.exports) module.exports = Calc;
   else root.Calc = Calc;

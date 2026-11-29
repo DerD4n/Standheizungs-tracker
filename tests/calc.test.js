@@ -125,10 +125,11 @@ test("Ohne Tankgröße: Kosten = Betrag der Nachfüllungen", () => {
 
 /* ---------- Verteilen auf Zeiträume ---------- */
 test("Abschnitt über den Heizjahr-Wechsel wird nach Tagen aufgeteilt", () => {
+  // ohne Uhrzeit = 12:00 → 20.8. 12:00 bis 1.9. 0:00 = 11,5 Tage, Rest 9,5 Tage
   const f = [fill("2026-08-20", 40, 68), fill("2026-09-10", 21, 42)]; // 21 Tage, 1 l/Tag, 2 €/Tag
   const iv = C.intervals(f, 0);
   const alt = C.share(iv, ...C.hjRange(2025, 8)), neu = C.share(iv, ...C.hjRange(2026, 8));
-  near(alt.liters, 12); near(neu.liters, 9); near(alt.cost + neu.cost, 42);
+  near(alt.liters, 11.5); near(neu.liters, 9.5); near(alt.cost + neu.cost, 42);
 });
 
 test("Zeitumstellung: Monatsanteile ergeben genau die Gesamtmenge", () => {
