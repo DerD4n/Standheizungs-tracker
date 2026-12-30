@@ -79,7 +79,10 @@
     return [...fills].sort((a, b) => timeIdx(a.date) - timeIdx(b.date) || (a.created || 0) - (b.created || 0));
   }
 
-  function intervals(fills, cap) {
+  /** pauses (optional): pausierte Zeit zählt nicht als Verbrauchszeit – Liter pro Tag beziehen sich
+      auf die aktiven Tage, und beim Verteilen auf Zeiträume bekommt die Pausenzeit nichts ab. */
+  function intervals(fills, cap, pauses) {
+    const pz = pauses && pauses.length ? pauses : null;
     const f = sortFills(fills);
     const fifo = cap > 0;
     const out = [];
@@ -110,8 +113,11 @@
       if (fifo) q.push({ l: x.liters || 0, p: ppl(x) });
 
       if (d >= MIN_GAP) {
-        out.push({ from: dateOf(Math.floor(a)), to: dateOf(Math.floor(b)), fromD: a, toD: b, days: d, liters: accL, cost, paid: accC,
-          rate: accL / d, costRate: cost / d, price: accL ? cost / accL : 0, end: x, members: [...members] });
+        // aktive (nicht pausierte) Tage; mindestens ein halber Tag, falls fast alles pausiert war
+        const act = pz ? Math.max(Math.min(d, MIN_GAP), d * (1 - pausedShare(pz, a, b))) : d;
+        out.push({ from: dateOf(Math.floor(a)), to: dateOf(Math.floor(b)), fromD: a, toD: b, days: act, span: d, pausedDays: d - act, pz,
+          liters: accL, cost, paid: accC,
+          rate: accL / act, costRate: cost / act, price: accL ? cost / accL : 0, end: x, members: [...members] });
         start = x;
       } else if (out.length) {
         // Zweite Vollbetankung kurz danach (< 12 h): gehört zum vorigen Abschnitt
@@ -135,7 +141,17 @@
     for (const iv of ivs) {
       const s = Math.max(iv.fromD, ai == null ? -Infinity : ai);
       const e = Math.min(iv.toD, bi == null ? Infinity : bi);
-      if (e > s) { const d = e - s; L += iv.rate * d; C += iv.costRate * d; D += d; }
+      if (e > s) {
+        // nur aktive Zeit bekommt Verbrauch; über den ganzen Abschnitt ergibt das genau seine Liter
+        let d = e - s;
+        if (iv.pz) {
+          const raw = iv.span - iv.span * pausedShare(iv.pz, iv.fromD, iv.toD);   // tatsächlich aktive Zeit
+          d = raw > 1e-9
+            ? d * (1 - pausedShare(iv.pz, s, e)) * (iv.days / raw)                 // (Faktor ≠ 1 nur bei Mindestdauer)
+            : d * (iv.days / iv.span);                                              // ganz pausiert: gleichmäßig
+        }
+        L += iv.rate * d; C += iv.costRate * d; D += d;
+      }
     }
     return { liters: L, cost: C, days: D };
   }
@@ -212,7 +228,9 @@
       // Wetterbasierter Tageswert (gelerntes Modell × Heizgrade), falls vorhanden
       const wx = opts.dayRate ? opts.dayRate(d) : null;
       const useOwn = !wx && own[m] != null;
-      const r = (wx ? wx.rate : useOwn ? own[m] : k * weight(d)) * open;
+      // pausierte Zeit verbraucht nichts (opts.pauseShare(d) = Anteil des Tages in Pausen)
+      const ps = opts.pauseShare ? Math.min(open, opts.pauseShare(d)) : 0;
+      const r = (wx ? wx.rate : useOwn ? own[m] : k * weight(d)) * (open - ps);
       if (useOwn) ownDays++;
       if (wx) wxDays++;
       if (d + 1 <= firstFrom) preDays++;
@@ -322,8 +340,19 @@
   }
 
   /** Pausen: [{from: Tagesindex, to: Tagesindex|null}] – Ende exklusiv, null = läuft noch. */
-  function isPaused(pauses, d) {
-    return !!(pauses && pauses.some((p) => d >= p.from && (p.to == null || d < p.to)));
+  /* Pausen: [{from, to|null, note}] – Zeitpunkte als Tagesindex mit Bruchteil (wie Tankfüllungen),
+     Ende exklusiv, to = null heißt "läuft noch". Ältere Pausen mit ganzen Tagen = jeweils 0:00 Uhr. */
+  function isPaused(pauses, t) {
+    return !!(pauses && pauses.some((p) => t >= p.from && (p.to == null || t < p.to)));
+  }
+  /** Anteil (0…1) des Zeitraums [t0, t1), der in Pausen liegt (überlappende Pausen zählen einmal). */
+  function pausedShare(pauses, t0, t1) {
+    if (!pauses || !pauses.length || t1 <= t0) return 0;
+    const segs = pauses.map((p) => [Math.max(t0, p.from), Math.min(t1, p.to == null ? Infinity : p.to)])
+      .filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+    let sum = 0, end = t0;
+    for (const [a, b] of segs) { const s0 = Math.max(a, end); if (b > s0) { sum += b - s0; end = b; } }
+    return Math.min(1, sum / (t1 - t0));
   }
 
   /** Lern-Stichproben: je Abschnitt (ab `since`) verbrauchte Liter, aktive Tage und deren Wetter.
@@ -335,10 +364,12 @@
       const parts = []; let ok = true, days = 0;
       for (let d = Math.floor(iv.fromD); d < iv.toD; d++) {
         const f0 = Math.max(iv.fromD, d) - d, f1 = Math.min(iv.toD, d + 1) - d;
-        if (f1 <= f0 || isPaused(pauses, d)) continue;
+        if (f1 <= f0) continue;
+        const w = 1 - pausedShare(pauses, d + f0, d + f1);   // pausierte Zeit zählt nicht
+        if (w <= 1e-9) continue;
         const r = dayRec(d);
         if (!r) { ok = false; break; }
-        parts.push({ rec: r, f0, f1 }); days += f1 - f0;
+        parts.push({ rec: r, f0, f1, w }); days += (f1 - f0) * w;
       }
       if (ok && parts.length) out.push({ liters: iv.liters, days, parts });
     }
@@ -362,7 +393,7 @@
   function fitWeather(samples) {
     if (!samples.length) return null;
     const tryBase = (base) => {
-      const S = samples.map((s) => ({ L: s.liters, D: s.days, H: s.parts.reduce((x, p) => x + hddPart(p.rec, base, p.f0, p.f1), 0) }));
+      const S = samples.map((s) => ({ L: s.liters, D: s.days, H: s.parts.reduce((x, p) => x + hddPart(p.rec, base, p.f0, p.f1) * (p.w ?? 1), 0) }));
       const m = fitAB(S);
       const sse = S.reduce((x, s) => x + (s.L - m.a * s.D - m.b * s.H) ** 2, 0);
       return { ...m, base, sse };
@@ -419,7 +450,7 @@
 
   const Calc = { DAY, GTZ, parseD, dayIdx, dateOf, weight, daysInMonth, hjOf, hjRange,
     timeIdx, timeOfDate, dateTimeOf, MIN_GAP,
-    BASES, DEFAULT_BASE, dailyFromHourly, hddAt, hddPart, climateFrom, isPaused, weatherSamples, fitWeather, usageOf, simulateTank,
+    BASES, DEFAULT_BASE, dailyFromHourly, hddAt, hddPart, climateFrom, isPaused, pausedShare, weatherSamples, fitWeather, usageOf, simulateTank,
     sortFills, intervals, share, forecast, tankLeft };
   if (typeof module !== "undefined" && module.exports) module.exports = Calc;
   else root.Calc = Calc;

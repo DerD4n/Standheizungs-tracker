@@ -191,6 +191,10 @@ table.cmp tr:last-child td{border-bottom:0}
 .wx .wattr a{color:inherit}
 .pausebtn{margin-top:14px;width:100%;border:1px dashed var(--line);background:var(--surface-2);border-radius:12px;padding:10px;font-weight:600;cursor:pointer;color:var(--text-2)}
 .pausebtn.on{border-style:solid;border-color:color-mix(in srgb,var(--blue) 50%,transparent);background:color-mix(in srgb,var(--blue) 12%,transparent);color:var(--text)}
+.ico.pz{background:color-mix(in srgb,var(--blue) 15%,transparent)}
+.entry.pz .t{font-weight:600}
+.plist .entry:first-child{border-top:0}
+.pform .row2{grid-template-columns:1fr 1fr}
 .pausetag{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--blue) 15%,transparent);color:var(--text);margin-left:8px;vertical-align:3px}
 .locseg{display:flex;gap:6px;flex-wrap:wrap}
 .locres{margin-top:8px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
@@ -356,6 +360,13 @@ table.cmp tr:last-child td{border-bottom:0}
         <label class="switch sm"><input type="checkbox" id="pauseOpt" data-i18n-aria="opt.pause"><span></span></label></div>
     </div>
 
+    <div class="card hidden" id="pauseCard">
+      <h2 id="pauseCardH" data-i18n="pause.title"></h2>
+      <div class="plist" id="pauseList"></div>
+      <div class="actions" style="margin-top:8px"><button class="btn" id="pauseAdd" data-i18n="pause.add"></button></div>
+      <div class="hint" style="margin-top:8px" data-i18n="pause.listHint"></div>
+    </div>
+
     <div class="card">
       <h2 data-i18n="lang.title"></h2>
       <div class="pills" id="langPills">
@@ -438,6 +449,23 @@ table.cmp tr:last-child td{border-bottom:0}
     </form>
   </div>
 </div>
+<div class="overlay" id="pov">
+  <div class="sheet" role="dialog" aria-modal="true">
+    <h3 id="pTitle"></h3>
+    <form id="pform" class="pform" autocomplete="off">
+      <div class="field"><label data-i18n="pause.from"></label><input id="pFrom" type="datetime-local" required></div>
+      <label class="check"><input type="checkbox" id="pOpen"><div><span data-i18n="pause.running"></span><div class="h" data-i18n="pause.runningHint"></div></div></label>
+      <div class="field" id="pToWrap"><label data-i18n="pause.to"></label><input id="pTo" type="datetime-local"></div>
+      <div class="field"><label data-i18n="pause.note"></label><input id="pNote" maxlength="200" data-i18n-ph="pause.note.ph"></div>
+      <div class="hint" id="pInfo" style="margin:-4px 0 12px"></div>
+      <div class="actions">
+        <button type="button" class="btn danger hidden" id="pDel" data-i18n="btn.delete"></button>
+        <button type="button" class="btn" id="pCancel" data-i18n="btn.cancel"></button>
+        <button type="submit" class="btn primary" data-i18n="btn.save"></button>
+      </div>
+    </form>
+  </div>
+</div>
 <div class="overlay" id="hov">
   <div class="sheet" role="dialog" aria-modal="true">
     <h3 data-i18n="heaters.title"></h3>
@@ -457,7 +485,9 @@ const $ = (id) => document.getElementById(id);
 const DEFAULT_SETTINGS = { yearStart:8, notify:{on:false, days:3, hour:18}, widget:null, lang:"auto", weather:{on:false}, pauseFeature:false };
 const t=I18N.t, tn=I18N.tn;
 const cleanLoc=(l)=>{ l=l||{}; const fx=l.mode==="fixed"&&isFinite(l.lat)&&isFinite(l.lon); return fx? {mode:"fixed",lat:+(+l.lat).toFixed(2),lon:+(+l.lon).toFixed(2),name:String(l.name||"").slice(0,80)} : {mode:l.mode==="fixed"?"fixed":"phone"}; };
-const cleanPauses=(p)=>Array.isArray(p)? p.filter(x=>x&&Number.isInteger(x.from)).map(x=>({from:x.from,to:Number.isInteger(x.to)?x.to:null})).slice(-200) : [];
+/* Pausen: from/to als Tagesindex mit Bruchteil (Uhrzeit), to=null = läuft noch, dazu eine Notiz */
+const cleanPauses=(p)=>Array.isArray(p)? p.filter(x=>x&&isFinite(x.from)).map((x,i)=>({id:String(x.id||("p"+Math.round(x.from*1440)+"_"+i)).slice(0,40), from:+x.from, to:isFinite(x.to)&&x.to!==null?+x.to:null, note:String(x.note||"").slice(0,200)}))
+  .filter(x=>x.to==null||x.to>x.from).sort((a,b)=>a.from-b.from).slice(-300) : [];
 const newHeater=(o={})=>({ id:o.id||("h"+Date.now().toString(36)+Math.random().toString(36).slice(2,5)), name:String(o.name||"").slice(0,60), model:String(o.model||"").slice(0,80), fuel:o.fuel||"Diesel", tank:o.tank??null, notify:o.notify!==false,
   loc:cleanLoc(o.loc), wxSince:Number.isInteger(o.wxSince)?o.wxSince:null, pauses:cleanPauses(o.pauses) });
 const FUELS=[["Diesel","#2a78d6","#3987e5"],["Heizöl","#eb6834","#d95926"],["HVO100","#1baf7a","#199e70"],["Petroleum","#eda100","#c98500"],["Benzin","#e87ba4","#d55181"],["Sonstiges","#008300","#0ca30c"]];
@@ -534,7 +564,7 @@ const daysTxt=(n)=>{ const r=Math.round(n*10)/10; return Number.isInteger(r)? tn
    Vollbetankung bis einschließlich der aktuellen; Zeitraum = Tage zwischen beiden. */
 function heaterFills(h){ const id=(h||H()).id; return state.fills.filter(f=>hid(f)===id); }
 function sortedAsc(h){ return Calc.sortFills(heaterFills(h)); }
-function intervals(h){ h=h||H(); return Calc.intervals(heaterFills(h), num(h.tank)||0); }
+function intervals(h){ h=h||H(); return Calc.intervals(heaterFills(h), num(h.tank)||0, h.pauses); }
 // Verbrauch/Kosten anteilig auf einen Zeitraum [a,b) verteilen (ganze Tage, zeitumstellungsfest)
 const share=(ivs,a,b)=>Calc.share(ivs,a,b);
 const seasonName=(y)=> SM()===0 ? `${y}` : `${y}/${String(y+1).slice(2)}`;
@@ -652,7 +682,8 @@ function heroHTML(){
   }
   if(state.settings.pauseFeature){
     const p=pausedNow(H());
-    html+=`<button class="pausebtn${p?" on":""}" id="pauseBtn">${p? t("pause.resume",{date:dmFmt.format(Calc.dateOf(p.from))}) : t("pause.start")}</button>`;
+    html+=`<button class="pausebtn${p?" on":""}" id="pauseBtn">${p? t("pause.resume",{date:fmtT(p.from,true)}) : t("pause.start")}</button>`;
+    if(p && p.note) html+=`<div class="hint" style="margin-top:6px;text-align:center">${esc(p.note)}</div>`;
   }
   return html;
 }
@@ -661,7 +692,7 @@ function fillHTML(f, ivByEnd){
   const iv=ivByEnd.get(f.id);
   const ppl=f.liters? (f.total||0)/f.liters : 0;
   let x="";
-  if(iv) x=`<div class="x">${t("fill.interval",{days:daysTxt(iv.days),rate:`${n2.format(iv.rate)} ${UL()}`,cost:eur(iv.costRate)})}</div>`;
+  if(iv) x=`<div class="x">${t("fill.interval",{days:daysTxt(iv.days)+(iv.pausedDays>0.04? t("fill.pausedExtra",{days:daysTxt(iv.pausedDays)}) : ""),rate:`${n2.format(iv.rate)} ${UL()}`,cost:eur(iv.costRate)})}</div>`;
   else if(!f.full) x=`<div class="x" style="color:var(--muted)">${t("fill.partial")}</div>`;
   return `<div class="entry" data-id="${esc(f.id)}"><div class="ico">⛽</div><div class="main">
     <div class="t">${n2.format(f.liters||0)} ${UL()}${f.full?"":`<span class="badge">${t("badge.partial")}</span>`}</div>
@@ -693,11 +724,13 @@ function render(){
   $("forecast").innerHTML=forecastHTML(); renderForecastChart(); renderWx();
   $("recent").innerHTML = desc.length? desc.slice(0,4).map(f=>fillHTML(f,ivByEnd)).join("") : `<div class="empty">${t("empty.recent")}</div>`;
 
-  if(!desc.length) $("fullList").innerHTML=`<div class="empty">${t("empty.list")}</div>`;
+  const showP=state.settings.pauseFeature || (st.pauses||[]).length>0;
+  const hist=[...desc.map(f=>({t:Calc.timeIdx(f.date), f})), ...(showP? (st.pauses||[]).map(p=>({t:p.from, p})) : [])].sort((a,b)=>b.t-a.t);
+  if(!hist.length) $("fullList").innerHTML=`<div class="empty">${t("empty.list")}</div>`;
   else { let html="",cur="";
-    for(const f of desc){ const d=parseD(f.date), key=`${MONTHS_L[d.getMonth()]} ${d.getFullYear()}`;
+    for(const x of hist){ const d=Calc.dateOf(Math.floor(x.t)), key=`${MONTHS_L[d.getMonth()]} ${d.getFullYear()}`;
       if(key!==cur){ if(cur) html+="</div>"; cur=key; html+=`<div class="month-h">${key}</div><div>`; }
-      html+=fillHTML(f,ivByEnd); }
+      html+= x.f ? fillHTML(x.f,ivByEnd) : pauseHTML(x.p); }
     $("fullList").innerHTML=html+"</div>"; }
 
   // Saisonauswahl
@@ -725,6 +758,7 @@ function render(){
   $("sYearStart").value=String(SM());
   $("sYearHint").textContent = SM()===0 ? t("hj.calHint") : t("hj.hint",{span:hjSpan(),name:seasonName(curSeason())});
   document.querySelectorAll("#langPills .pill").forEach(b=>b.classList.toggle("on",b.dataset.l===(state.settings.lang||"auto")));
+  renderPauses();
   renderNotify(); renderWidgetCard(); renderWxSettings(); syncNative(); renderUpdate();
 }
 
@@ -736,12 +770,11 @@ function forecast(){
   const ivs=intervals(); if(!ivs.length) return null;
   const h=H(), T=Calc.dayIdx(today()), m=WX_ON()? wxModel(h) : null;
   const dayRate=(d)=>{
-    if(Calc.isPaused(h.pauses,d) && (pausedNow(h) || d<T)) return {rate:0,u:0};
     if(!m) return null;
     const u=wxUse(h,d); if(u==null) return null;
     return {rate:u, u: d<=T+16 ? (m.prior?.3:.12) : (m.prior?.4:.25)};
   };
-  return Calc.forecast(ivs,{yearStart:SM(), today:today(), price:lastPaidPrice(), dayRate});
+  return Calc.forecast(ivs,{yearStart:SM(), today:today(), price:lastPaidPrice(), dayRate, pauseShare:(d)=>pShare(h,d,d+1)});
 }
 const roundEur=(v)=>{ const r=v>=1000?50:v>=200?10:5; return eur0(Math.round(v/r)*r); };
 function forecastHTML(){
@@ -797,10 +830,11 @@ function tankState(h){
   const m=WX_ON()? wxModel(h) : null;
   let viaWx=false;
   const sim=Calc.simulateTank(cap, fillT, (d,f0,f1)=>{
-    if(Calc.isPaused(h.pauses,d)) return 0;
+    const act=1-pShare(h,d+f0,d+f1);   // pausierte Zeit verbraucht nichts
+    if(act<=0) return 0;
     const u=m? Calc.usageOf(m, wxRec(h,d), false, f0, f1) : null;
-    if(u!=null){ viaWx=true; return u; }
-    return rate*(f1-f0);
+    if(u!=null){ viaWx=true; return u*act; }
+    return rate*(f1-f0)*act;
   }, 500);
   const pos=Math.max(0,T-fillT), i=Math.floor(pos);
   const left = i>=sim.left.length-1 ? (sim.emptyD!=null && T>=sim.emptyD ? 0 : sim.left[sim.left.length-1])
@@ -878,11 +912,19 @@ function renderWidgetCard(){
 
 /* ---------- Wetter & Standort ---------- */
 const WX_ON=()=> !!(APP && APP.requestLocation && state.settings.weather.on);
-const pausedNow=(h)=>{ const T=Calc.dayIdx(today()); return (h.pauses||[]).find(p=>p.to==null && p.from<=T) || null; };
+const nowT=()=>Calc.timeOfDate(new Date());
+/* Pause, die gerade läuft (offen oder mit Ende in der Zukunft) */
+const pausedNow=(h)=>{ const T=nowT(); return (h.pauses||[]).find(p=>p.from<=T && (p.to==null || T<p.to)) || null; };
+const pShare=(h,t0,t1)=>Calc.pausedShare(h.pauses,t0,t1);
 function togglePause(){
-  const h=H(), T=Calc.dayIdx(today()), p=pausedNow(h);
-  if(p){ if(p.from>=T) h.pauses=h.pauses.filter(x=>x!==p); else p.to=T; toast(t("pause.resumed")); }
-  else { h.pauses=[...(h.pauses||[]), {from:T,to:null}]; toast(t("pause.paused")); }
+  const h=H(), T=nowT(), p=pausedNow(h);
+  if(p){
+    if(T-p.from < 1/1440) h.pauses=h.pauses.filter(x=>x!==p); else p.to=T;   // versehentlich getippt → wieder weg
+    toast(t("pause.resumed"));
+  } else {
+    h.pauses=[...(h.pauses||[]), {id:"p"+Date.now().toString(36)+Math.random().toString(36).slice(2,6), from:T, to:null, note:""}];
+    toast(t("pause.paused"));
+  }
   lastNative=""; saveSettings();
 }
 function locFor(h,d){
@@ -972,8 +1014,8 @@ function renderWx(){
   const days=[]; let L7=0, L16=0, missing=0;
   const price=lastPaidPrice()||0;
   for(let d=T; d<T+16; d++){
-    const rec=wxRec(h,d), p=Calc.isPaused(h.pauses,d) && !!pausedNow(h);
-    const u=p? 0 : (m&&rec? Calc.usageOf(m,rec,false) : null);
+    const rec=wxRec(h,d), ps=pShare(h,d,d+1), p=ps>=0.999;
+    const u=p? 0 : (m&&rec? Calc.usageOf(m,rec,false)*(1-ps) : null);
     if(u==null) missing++;
     days.push({d,rec,u,p}); if(u!=null){ L16+=u; if(d<T+7) L7+=u; }
   }
@@ -1188,6 +1230,7 @@ $("bkImport").onclick=async()=>{
 window.__handleBack=()=>{
   if($("ov").classList.contains("on")){ closeForm(); return true; }
   if($("hov").classList.contains("on")){ $("hov").classList.remove("on"); return true; }
+  if($("pov").classList.contains("on")){ closePause(); return true; }
   if(state.view!=="home"){ go("home"); return true; }
   return false;
 };
@@ -1208,7 +1251,9 @@ document.querySelectorAll("#period button").forEach(b=>b.onclick=()=>{ state.per
 $("seasonSel").addEventListener("change",()=>{ state.seasonY=+$("seasonSel").value; render(); });
 $("langPills").addEventListener("click",ev=>{ const b=ev.target.closest(".pill"); if(!b) return; state.settings.lang=b.dataset.l; applyLang(); saveSettings(); lastNative=""; render(); toast(t("toast.lang")); });
 if(darkMQ&&darkMQ.addEventListener) darkMQ.addEventListener("change",()=>render());
-document.addEventListener("click",ev=>{ const row=ev.target.closest(".entry"); if(!row) return; const f=state.fills.find(x=>x.id===row.dataset.id); if(f) openForm(f); });
+document.addEventListener("click",ev=>{ const row=ev.target.closest(".entry"); if(!row) return;
+  if(row.dataset.pid){ const p=(H().pauses||[]).find(x=>x.id===row.dataset.pid); if(p) openPause(p); return; }
+  const f=state.fills.find(x=>x.id===row.dataset.id); if(f) openForm(f); });
 
 $("sSave").onclick=()=>{
   Object.assign(H(),{name:$("sName").value.trim().slice(0,60), model:$("sModel").value.trim().slice(0,80), fuel:$("sFuel").value, tank:num($("sTank").value)});
@@ -1242,6 +1287,72 @@ $("hDel").onclick=async()=>{
   for(const id of ids){ await deleteFill(id); }
   saveSettings(); toast(t("toast.heaterDeleted"));
 };
+
+/* ---------- Pausen bearbeiten ---------- */
+const tToInput=(t)=>toInputDT(Calc.dateTimeOf(t));
+const inputToT=(v)=>{ const c=cleanDate(v); return c? Calc.timeIdx(c.length>10? c : c+"T00:00") : null; };
+/* Zeitpunkt anzeigen: Datum + Uhrzeit (kurz = ohne Jahr) */
+const fmtT=(tt,short)=>{ const d=Calc.dateTimeOf(tt); return `${(short? dmFmt : dFmt).format(d)} · ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+function pauseHTML(p){
+  const T=nowT(), running=p.from<=T && (p.to==null||T<p.to), planned=p.from>T;
+  const end=p.to==null? null : p.to, dur=(end??T)-p.from;
+  const when = end==null ? t("pause.since",{date:fmtT(p.from)}) : `${fmtT(p.from)} – ${fmtT(end, Math.floor(end)===Math.floor(p.from) || Calc.dateTimeOf(end).getFullYear()===Calc.dateTimeOf(p.from).getFullYear())}`;
+  const state_ = running? t("pause.ongoing") : planned? t("pause.planned") : "";
+  return `<div class="entry pz" data-pid="${esc(p.id)}"><div class="ico pz">⏸</div><div class="main">
+    <div class="t">${t("pause.label")}${state_?`<span class="badge">${state_}</span>`:""}</div>
+    <div class="s">${when}${p.note?" · "+esc(p.note):""}</div></div>
+    <div class="r"><div class="t">${dur>0? daysTxt(dur) : "–"}</div></div></div>`;
+}
+function renderPauses(){
+  const h=H(), list=[...(h.pauses||[])].sort((a,b)=>b.from-a.from);
+  const show=state.settings.pauseFeature || list.length>0;
+  $("pauseCard").classList.toggle("hidden",!show);
+  if(!show) return;
+  $("pauseCardH").textContent = state.heaters.length>1 ? t("pause.titleFor",{name:h.name||t("noName")}) : t("pause.title");
+  $("pauseList").innerHTML = list.length? list.slice(0,30).map(pauseHTML).join("") : `<div class="empty" style="padding:12px">${t("pause.none")}</div>`;
+}
+let editingP=null;
+function openPause(p){
+  editingP=p||null;
+  const T=nowT();
+  $("pTitle").textContent= p? t("pause.edit") : t("pause.new");
+  $("pFrom").value=tToInput(p? p.from : T-1);
+  const open = p? p.to==null : false;
+  $("pOpen").checked=open;
+  $("pTo").value= p&&p.to!=null? tToInput(p.to) : tToInput(T);
+  $("pNote").value= p? p.note||"" : "";
+  $("pDel").classList.toggle("hidden",!p);
+  $("pDel").dataset.confirm=""; $("pDel").textContent=t("btn.delete");
+  pFormSync(); $("pov").classList.add("on");
+}
+function closePause(){ $("pov").classList.remove("on"); editingP=null; }
+function pFormSync(){
+  const open=$("pOpen").checked; $("pToWrap").classList.toggle("hidden",open); $("pTo").required=!open;
+  const a=inputToT($("pFrom").value), b=open? nowT() : inputToT($("pTo").value);
+  $("pInfo").textContent = a!=null && b!=null && b>a ? t("pause.length",{days:daysTxt(b-a)}) : "";
+}
+["pFrom","pTo"].forEach(id=>$(id).addEventListener("input",pFormSync));
+$("pOpen").addEventListener("change",pFormSync);
+$("pauseAdd").onclick=()=>openPause(null);
+$("pCancel").onclick=closePause;
+$("pov").addEventListener("click",ev=>{ if(ev.target===$("pov")) closePause(); });
+$("pDel").onclick=()=>{
+  const b=$("pDel");
+  if(b.dataset.confirm!=="1"){ b.dataset.confirm="1"; b.textContent=t("btn.sure"); setTimeout(()=>{b.dataset.confirm="";b.textContent=t("btn.delete");},3000); return; }
+  const h=H(); h.pauses=h.pauses.filter(x=>x.id!==editingP.id); closePause(); lastNative=""; saveSettings(); toast(t("pause.deleted"));
+};
+$("pform").addEventListener("submit",ev=>{
+  ev.preventDefault();
+  const h=H(), from=inputToT($("pFrom").value), open=$("pOpen").checked, to=open? null : inputToT($("pTo").value);
+  if(from==null){ toast(t("pause.errFrom")); return; }
+  if(!open && (to==null || to<=from)){ toast(t("pause.errOrder")); return; }
+  const others=(h.pauses||[]).filter(x=>!editingP || x.id!==editingP.id);
+  const hit=others.find(x=> from < (x.to??Infinity) && (to??Infinity) > x.from);
+  if(hit){ toast(t("pause.errOverlap",{when:fmtT(hit.from,true)})); return; }
+  const p={ id: editingP? editingP.id : "p"+Date.now().toString(36)+Math.random().toString(36).slice(2,6), from, to, note:$("pNote").value.trim().slice(0,200) };
+  h.pauses=[...others, p].sort((a,b)=>a.from-b.from);
+  closePause(); lastNative=""; saveSettings(); toast(t("pause.saved"));
+});
 
 /* Wetter, Standort, Pause */
 $("wxOn").addEventListener("change",()=>{
@@ -1369,7 +1480,7 @@ function closeForm(){ $("ov").classList.remove("on"); editing=null; }
 $("fab").onclick=()=>openForm();
 $("fCancel").onclick=closeForm;
 $("ov").addEventListener("click",ev=>{ if(ev.target===$("ov")) closeForm(); });
-document.addEventListener("keydown",ev=>{ if(ev.key==="Escape") closeForm(); });
+document.addEventListener("keydown",ev=>{ if(ev.key==="Escape"){ closeForm(); closePause(); } });
 $("fDel").onclick=async()=>{
   const b=$("fDel");
   if(b.dataset.confirm!=="1"){ b.dataset.confirm="1"; b.textContent=t("btn.sure"); setTimeout(()=>{b.dataset.confirm="";b.textContent=t("btn.delete");},3000); return; }

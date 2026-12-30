@@ -139,3 +139,30 @@ test("Heizjahr-Prognose: angefangener Tag zählt nur zum offenen Teil", () => {
   const fc = C.forecast(ivs, { yearStart: 8, today: new Date(2026, 10, 21), price: 2, dayRate: () => ({ rate: 4, u: 0.1 }) });
   near(fc.gapL, 4 * 0.25, 1e-9, "nur 18–24 Uhr am 20.11. geschätzt");
 });
+
+/* ---------- Pausen im Verbrauch pro Tag ---------- */
+test("Verbrauch pro Tag zählt nur aktive Tage", () => {
+  const f = [fill("2026-12-01T08:00", 20), fill("2026-12-20T18:00", 18)];
+  const pz = [{ from: C.timeIdx("2026-12-10T00:00"), to: C.timeIdx("2026-12-16T12:00") }];
+  const [iv] = C.intervals(f, 0, pz);
+  near(iv.span, 19 + 10 / 24); near(iv.pausedDays, 6.5); near(iv.days, iv.span - 6.5); near(iv.rate, 18 / iv.days);
+  // ohne Pausen wie bisher
+  near(C.intervals(f, 0)[0].rate, 18 / iv.span);
+});
+
+test("Verteilen: Pausenzeit bekommt nichts ab, Summe bleibt", () => {
+  const f = [fill("2026-12-01T08:00", 20), fill("2026-12-20T18:00", 18)];
+  const pz = [{ from: C.timeIdx("2026-12-10T00:00"), to: C.timeIdx("2026-12-16T12:00") }];
+  const ivs = C.intervals(f, 0, pz);
+  near(C.share(ivs, new Date(2026, 11, 11), new Date(2026, 11, 16)).liters, 0, 1e-9, "mitten in der Pause");
+  near(C.share(ivs, new Date(2026, 11, 1), new Date(2027, 0, 1)).liters, 18, 1e-9, "ganzer Monat");
+  const a = C.share(ivs, new Date(2026, 11, 1), new Date(2026, 11, 10)).liters, b = C.share(ivs, new Date(2026, 11, 16), new Date(2026, 11, 31)).liters;
+  near(a + b, 18, 1e-9);
+});
+
+test("Fast ganz pausiert: Mindestdauer, Liter bleiben erhalten", () => {
+  const f = [fill("2026-12-01T08:00", 20), fill("2026-12-05T08:00", 1)];
+  const pz = [{ from: C.timeIdx("2026-12-01T09:00"), to: null }];
+  const ivs = C.intervals(f, 0, pz);
+  near(ivs[0].days, C.MIN_GAP); near(C.share(ivs, null, null).liters, 1, 1e-9);
+});

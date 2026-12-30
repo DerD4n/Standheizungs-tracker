@@ -172,3 +172,40 @@ test("Heizjahr-Prognose nutzt Wetter-Tageswerte statt Kurve", () => {
   near(wx.restL, 5 * restDays, 1e-6);
   assert.ok((wx.high - wx.total) / wx.rest < (plain.high - plain.total) / plain.rest, "Spanne mit Wetter relativ enger");
 });
+
+/* ---------- Pausen mit Uhrzeit ---------- */
+test("Pausen-Anteil: Teil-Tage, offene Pause, Überlappung zählt einmal", () => {
+  const p = [{ from: 10.75, to: 12.25 }, { from: 12, to: 12.5 }, { from: 20, to: null }];
+  near(C.pausedShare(p, 10, 11), 0.25, 1e-9, "ab 18 Uhr");
+  near(C.pausedShare(p, 11, 12), 1);
+  near(C.pausedShare(p, 12, 13), 0.5, 1e-9, "überlappend bis 12:00");
+  near(C.pausedShare(p, 19, 21), 0.5, 1e-9, "offene Pause");
+  assert.equal(C.pausedShare(p, 13, 14), 0);
+  assert.equal(C.pausedShare([], 0, 1), 0);
+});
+
+test("Alte Pausen mit ganzen Tagen funktionieren weiter", () => {
+  const p = [{ from: 100, to: 105 }];
+  near(C.pausedShare(p, 104, 105), 1); near(C.pausedShare(p, 105, 106), 0);
+  assert.equal(C.isPaused(p, 104.9), true); assert.equal(C.isPaused(p, 105), false);
+});
+
+test("Lernen: halber Pausentag zählt nur halb", () => {
+  // 10 Tage à 10 Heizgrade, Pause von Tag 104 12:00 bis Tag 106 12:00 = 2 Tage → 8 aktive Tage
+  const recs = {}; for (let d = 100; d < 110; d++) recs[d] = rec(10);
+  const s = C.weatherSamples([{ fromD: 100, toD: 110, liters: 16 }], { dayRec: (d) => recs[d], pauses: [{ from: 104.5, to: 106.5 }] });
+  near(s[0].days, 8); near(C.fitWeather(s).b, 0.2);
+});
+
+test("Heizjahr-Prognose: geplante/laufende Pause zählt als 0", () => {
+  const f = []; let n = 0;
+  const add = (date, L) => f.push({ id: "p" + ++n, date, liters: L, total: L * 2, full: true, created: n });
+  add("2026-09-01T00:00", 60); add("2026-11-20T00:00", 80);
+  const ivs = C.intervals(f, 0);
+  const T = new Date(2026, 10, 20), Td = C.dayIdx(T);
+  const base = C.forecast(ivs, { yearStart: 8, today: T, price: 2, dayRate: () => ({ rate: 4, u: 0.1 }) });
+  const p = [{ from: Td + 10, to: Td + 20 }];
+  const paused = C.forecast(ivs, { yearStart: 8, today: T, price: 2, dayRate: () => ({ rate: 4, u: 0.1 }),
+    pauseShare: (d) => C.pausedShare(p, d, d + 1) });
+  near(base.restL - paused.restL, 40, 1e-9);
+});
